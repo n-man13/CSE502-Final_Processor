@@ -759,11 +759,73 @@ typedef struct packed {
 	logic [1:0] mem_to_reg; // 00 ALU, 01 memory/atomic result, 10 ecall return
 } control_t;
 
+// Direct-mapped branch target buffer. Conditional branches use the 2-bit
+// counter for direction; JALR entries only supply a target.
+module btb #(
+	parameter int ENTRIES = 256
+) (
+	input  logic clk, reset,
+	input  logic [63:0] lookup_pc,
+	output logic lookup_hit,
+	output logic [1:0] lookup_ctr,
+	output logic [63:0] lookup_target,
+	input  logic upd_valid,
+	input  logic upd_is_branch, // 0: JALR
+	input  logic [63:0] upd_pc,
+	input  logic upd_taken,
+	input  logic [63:0] upd_target
+);
+	localparam int IDX = $clog2(ENTRIES);
+	localparam int TAG = 64 - 2 - IDX;
+
+	logic [ENTRIES-1:0] valid;
+	logic [TAG-1:0] tag [ENTRIES];
+	logic [63:0] target [ENTRIES];
+	logic [1:0] ctr [ENTRIES];
+
+	wire [IDX-1:0] l_idx = lookup_pc[2 +: IDX];
+	assign lookup_hit = valid[l_idx] && (tag[l_idx] == lookup_pc[63 -: TAG]);
+	assign lookup_ctr = ctr[l_idx];
+	assign lookup_target = target[l_idx];
+
+	wire [IDX-1:0] u_idx = upd_pc[2 +: IDX];
+	wire [TAG-1:0] u_tag = upd_pc[63 -: TAG];
+	wire u_hit = valid[u_idx] && (tag[u_idx] == u_tag);
+
+	always_ff @(posedge clk) begin
+		if (reset) begin
+			valid <= '0;
+		end else if (upd_valid) begin
+			if (!upd_is_branch) begin
+				valid[u_idx] <= 1'b1;
+				tag[u_idx] <= u_tag;
+				target[u_idx] <= upd_target;
+				ctr[u_idx] <= 2'b11;
+			end else if (u_hit) begin
+				if (upd_taken) begin
+					if (ctr[u_idx] != 2'b11) ctr[u_idx] <= ctr[u_idx] + 2'd1;
+					target[u_idx] <= upd_target;
+				end else if (ctr[u_idx] != 2'b00) begin
+					ctr[u_idx] <= ctr[u_idx] - 2'd1;
+				end
+			end else if (upd_taken) begin
+				// Allocate taken branches only, starting weakly taken.
+				valid[u_idx] <= 1'b1;
+				tag[u_idx] <= u_tag;
+				target[u_idx] <= upd_target;
+				ctr[u_idx] <= 2'b10;
+			end
+		end
+	end
+endmodule
+
 typedef struct packed {
 	logic valid;
 	logic [31:0] instr;
 	logic [63:0] pc;
 	logic [63:0] pc_plus_1;
+	logic pred_taken;          // IF predicted a taken control transfer
+	logic [63:0] pred_target;
 } if_id_t;
 
 typedef struct packed {
@@ -779,6 +841,8 @@ typedef struct packed {
 	logic [4:0] rs2;
 	codeword_t codeword;
 	control_t control;
+	logic pred_taken;
+	logic [63:0] pred_target;
 } id_ex_t;
 
 typedef struct packed {
@@ -812,7 +876,9 @@ module top
 	ID_WIDTH = 13,
 	ADDR_WIDTH = 64,
 	DATA_WIDTH = 64,
-	STRB_WIDTH = DATA_WIDTH/8
+	STRB_WIDTH = DATA_WIDTH/8,
+	BTB_ENTRIES = 64,
+	RAS_DEPTH = 16            // power of two
 )
 (
 	input  logic clk,
@@ -881,6 +947,17 @@ module top
 	logic [63:0] i_pending_pc;
 	logic i_cancel_resp;
 
+	// Branch prediction: the BTB is read with the request PC; the result travels
+	// with the request (_q) and then with the fetched word (fetch_btb_*).
+	logic btb_hit, btb_hit_q, fetch_btb_hit;
+	logic [1:0] btb_ctr, btb_ctr_q, fetch_btb_ctr;
+	logic [63:0] btb_tgt, btb_tgt_q, fetch_btb_tgt;
+	logic if_pred_taken;
+	logic [63:0] if_pred_target;
+	logic act_taken;          // EX: actual outcome of a control transfer
+	logic [63:0] act_target;
+	logic btb_upd_valid;
+
 	logic [63:0] regA_value, regB_value;
 	logic [63:0] id_regA, id_regB;
 	logic [63:0] immediate;
@@ -928,6 +1005,61 @@ module top
 		.mem_read_valid(i_mem_read_valid), .mem_read_data(i_mem_read_data),
 		.snoop_valid(m_axi_acvalid), .snoop_addr(m_axi_acaddr)
 	);
+
+	btb #(.ENTRIES(BTB_ENTRIES)) branch_target_buffer (
+		.clk(clk), .reset(reset),
+		.lookup_pc(if_req_pc), .lookup_hit(btb_hit),
+		.lookup_ctr(btb_ctr), .lookup_target(btb_tgt),
+		.upd_valid(btb_upd_valid), .upd_is_branch(id_ex.codeword != JALR),
+		.upd_pc(id_ex.pc), .upd_taken(act_taken), .upd_target(act_target)
+	);
+
+	// Partial decode of the fetched word: just enough to find control transfers
+	// and their PC-relative targets.
+	wire [6:0] pd_opcode = fetch_instr[6:0];
+	wire [2:0] pd_funct3 = fetch_instr[14:12];
+	wire pd_jal  = (pd_opcode == 7'b1101111);
+	wire pd_jalr = (pd_opcode == 7'b1100111) && (pd_funct3 == 3'b000);
+	wire pd_br   = (pd_opcode == 7'b1100011) && (pd_funct3 != 3'b010) && (pd_funct3 != 3'b011);
+	wire [63:0] pd_j_imm = {{44{fetch_instr[31]}}, fetch_instr[19:12], fetch_instr[20],
+		fetch_instr[30:21], 1'b0};
+	wire [63:0] pd_b_imm = {{52{fetch_instr[31]}}, fetch_instr[7], fetch_instr[30:25],
+		fetch_instr[11:8], 1'b0};
+
+	// Return address stack. Calls write x1/x5; returns are `jalr x0, 0(x1/x5)`.
+	// Pushes/pops are not repaired after a mispredict; EX verifies every target.
+	localparam int RAS_IDX = $clog2(RAS_DEPTH);
+	wire [4:0] pd_rd  = fetch_instr[11:7];
+	wire [4:0] pd_rs1 = fetch_instr[19:15];
+	wire pd_call = (pd_jal || pd_jalr) && (pd_rd == 5'd1 || pd_rd == 5'd5);
+	wire pd_ret  = pd_jalr && (pd_rd == 5'd0) && (pd_rs1 == 5'd1 || pd_rs1 == 5'd5)
+		&& (fetch_instr[31:20] == 12'd0);
+	logic [63:0] ras [RAS_DEPTH];
+	logic [RAS_IDX-1:0] ras_top;     // index of the most recent push
+	logic [RAS_IDX:0] ras_count;
+	wire ras_valid = (ras_count != 0);
+	wire [63:0] ras_tgt = ras[ras_top];
+
+	// JAL: always taken. Branch: BTB counter on a hit, otherwise backward-taken /
+	// forward-not-taken. Return: RAS top. Other JALR: BTB target on a hit.
+	// A BTB hit on anything else is ignored.
+	always_comb begin
+		if_pred_taken = 1'b0;
+		if_pred_target = fetch_pc + 64'd4;
+		if (pd_jal) begin
+			if_pred_taken = 1'b1;
+			if_pred_target = fetch_pc + pd_j_imm;
+		end else if (pd_br) begin
+			if_pred_taken = fetch_btb_hit ? fetch_btb_ctr[1] : pd_b_imm[63];
+			if (if_pred_taken) if_pred_target = fetch_pc + pd_b_imm;
+		end else if (pd_ret && ras_valid) begin
+			if_pred_taken = 1'b1;
+			if_pred_target = ras_tgt;
+		end else if (pd_jalr && fetch_btb_hit) begin
+			if_pred_taken = 1'b1;
+			if_pred_target = fetch_btb_tgt;
+		end
+	end
 
 	// Data cache
 	logic d_cpu_req_valid, d_cpu_req_ready;
@@ -1107,15 +1239,19 @@ module top
 		if (id_ex.codeword==AUIPC) begin alu_a=id_ex.pc; alu_b=id_ex.immediate; end
 	end
 
+	wire ex_is_branch = id_ex.codeword inside {BEQ, BNE, BLT, BGE, BLTU, BGEU};
+
+	// Resolve control transfers and check them against the IF prediction.
+	// Non-control instructions resolve as not taken, so a stray prediction is also undone.
 	always_comb begin
 		execute_alu_result = alu_raw_result;
 		execute_target=id_ex.pc_plus_1+id_ex.immediate;
-		redirect=1'b0;
-		redirect_pc='0;
+		act_taken = 1'b0;
+		act_target = id_ex.pc + id_ex.immediate;
 		if (id_ex.valid) begin
 			case (id_ex.codeword)
-				JAL: begin execute_target=id_ex.pc+id_ex.immediate; redirect=1'b1; redirect_pc=execute_target; execute_alu_result=id_ex.pc_plus_1; end
-				JALR: begin execute_target=(ex_operandA+id_ex.immediate)&~64'b1; redirect=1'b1; redirect_pc=execute_target; execute_alu_result=id_ex.pc_plus_1; end
+				JAL: begin act_taken=1'b1; execute_target=act_target; execute_alu_result=id_ex.pc_plus_1; end
+				JALR: begin act_taken=1'b1; act_target=(ex_operandA+id_ex.immediate)&~64'b1; execute_target=act_target; execute_alu_result=id_ex.pc_plus_1; end
 				AUIPC: execute_alu_result=id_ex.pc+id_ex.immediate;
 				// No privileged state: cycle/time/instret read a cycle counter, other CSRs read 0.
 				CSRRW,CSRRS,CSRRC,CSRRWI,CSRRSI,CSRRCI:
@@ -1123,15 +1259,18 @@ module top
 						12'hC00, 12'hC01, 12'hC02: execute_alu_result=cycle_count;
 						default: execute_alu_result=64'b0;
 					endcase
-				BEQ: if (ex_operandA==ex_operandB) begin redirect=1'b1; redirect_pc=id_ex.pc+id_ex.immediate; end
-				BNE: if (ex_operandA!=ex_operandB) begin redirect=1'b1; redirect_pc=id_ex.pc+id_ex.immediate; end
-				BLT: if ($signed(ex_operandA)<$signed(ex_operandB)) begin redirect=1'b1; redirect_pc=id_ex.pc+id_ex.immediate; end
-				BGE: if ($signed(ex_operandA)>= $signed(ex_operandB)) begin redirect=1'b1; redirect_pc=id_ex.pc+id_ex.immediate; end
-				BLTU: if (ex_operandA<ex_operandB) begin redirect=1'b1; redirect_pc=id_ex.pc+id_ex.immediate; end
-				BGEU: if (ex_operandA>=ex_operandB) begin redirect=1'b1; redirect_pc=id_ex.pc+id_ex.immediate; end
+				BEQ: act_taken = (ex_operandA==ex_operandB);
+				BNE: act_taken = (ex_operandA!=ex_operandB);
+				BLT: act_taken = ($signed(ex_operandA)<$signed(ex_operandB));
+				BGE: act_taken = ($signed(ex_operandA)>=$signed(ex_operandB));
+				BLTU: act_taken = (ex_operandA<ex_operandB);
+				BGEU: act_taken = (ex_operandA>=ex_operandB);
 				default: begin end
 			endcase
 		end
+		redirect = id_ex.valid && ((act_taken != id_ex.pred_taken) ||
+			(act_taken && act_target != id_ex.pred_target));
+		redirect_pc = act_taken ? act_target : id_ex.pc_plus_1;
 	end
 
 	// Dependences on a load in ID/EX are caught one stage later by ex_dep.
@@ -1149,6 +1288,25 @@ module top
 
 	// Do not redirect-flush while EX/MEM is still busy or the branch's operands are not ready.
 	wire take_redirect = redirect && !d_mem_busy && !ex_dep;
+	// The instruction in EX leaves it this cycle (exactly once per instruction).
+	wire ex_advance = id_ex.valid && (take_redirect || !pipeline_stall);
+	assign btb_upd_valid = ex_advance && (ex_is_branch || id_ex.codeword == JALR);
+
+	// Same condition that steers pc to if_pred_target.
+	wire if_accept = !take_redirect && !pipeline_stall && fetch_valid;
+	always_ff @(posedge clk) begin
+		if (reset) begin
+			ras_top <= '0;
+			ras_count <= '0;
+		end else if (if_accept && pd_call) begin
+			ras[ras_top + 1'b1] <= fetch_pc + 64'd4;
+			ras_top <= ras_top + 1'b1;
+			if (ras_count != RAS_DEPTH) ras_count <= ras_count + 1'b1;
+		end else if (if_accept && pd_ret && ras_valid) begin
+			ras_top <= ras_top - 1'b1;
+			ras_count <= ras_count - 1'b1;
+		end
+	end
 
 	// On a split access the second response completes the load: split_lo holds the first beat.
 	wire [127:0] load_raw = split_phase ? {d_cpu_resp_rdata, split_lo} : {64'b0, d_cpu_resp_rdata};
@@ -1181,6 +1339,12 @@ module top
 			i_pending <= 1'b0;
 			i_pending_pc <= entry;
 			i_cancel_resp <= 1'b0;
+			btb_hit_q <= 1'b0;
+			btb_ctr_q <= '0;
+			btb_tgt_q <= '0;
+			fetch_btb_hit <= 1'b0;
+			fetch_btb_ctr <= '0;
+			fetch_btb_tgt <= '0;
 			d_pending <= 1'b0;
 			amo_phase <= 1'b0;
 			amo_old <= '0;
@@ -1225,6 +1389,9 @@ module top
 				if (i_cpu_req_valid && i_cpu_req_ready) begin
 					i_pending <= 1'b1;
 					i_pending_pc <= if_req_pc;
+					btb_hit_q <= btb_hit;
+					btb_ctr_q <= btb_ctr;
+					btb_tgt_q <= btb_tgt;
 				end
 				if (i_cpu_resp_valid && i_pending && !i_cancel_resp) begin
 					i_pending <= 1'b0;
@@ -1233,6 +1400,9 @@ module top
 						i_cpu_resp_rdata[63:32] :
 						i_cpu_resp_rdata[31:0];
 					fetch_valid <= 1'b1;
+					fetch_btb_hit <= btb_hit_q;
+					fetch_btb_ctr <= btb_ctr_q;
+					fetch_btb_tgt <= btb_tgt_q;
 				end else if (i_cancel_resp && i_cpu_resp_valid) begin
 					i_pending <= 1'b0;
 					i_cancel_resp <= 1'b0;
@@ -1247,8 +1417,10 @@ module top
 						if_id.instr <= fetch_instr;
 						if_id.pc <= fetch_pc;
 						if_id.pc_plus_1 <= fetch_pc + 64'd4;
-						pc <= fetch_pc + 64'd4;
-						if_req_pc <= fetch_pc + 64'd4;
+						if_id.pred_taken <= if_pred_taken;
+						if_id.pred_target <= if_pred_target;
+						pc <= if_pred_target;
+						if_req_pc <= if_pred_target;
 						fetch_valid <= 1'b0;
 					end else begin
 						if_id <= '0;
@@ -1266,6 +1438,8 @@ module top
 					id_ex.rs2 <= rs2;
 					id_ex.codeword <= id_codeword;
 					id_ex.control <= decode_control;
+					id_ex.pred_taken <= if_id.pred_taken;
+					id_ex.pred_target <= if_id.pred_target;
 
 					ex_mem.valid <= id_ex.valid;
 					ex_mem.instr <= id_ex.instr;
@@ -1471,7 +1645,7 @@ module top
 			halting <= 1'b0;
 			halt_drain <= '0;
 		end else if (!halting) begin
-			if (take_redirect && id_ex.codeword == JALR && redirect_pc == 64'b0) begin
+			if (ex_advance && id_ex.codeword == JALR && act_target == 64'b0) begin
 				halting <= 1'b1;
 				halt_drain <= '0;
 			end
@@ -1514,6 +1688,54 @@ module top
 				$finish;
 			end
 		end
+	end
+
+	// Performance counters, reported when the simulation ends.
+	logic [63:0] perf_instret, perf_branches, perf_br_mispredicts;
+	logic [63:0] perf_jalrs, perf_jalr_mispredicts;
+	logic [63:0] perf_btb_lookups, perf_btb_hits;
+	// A fetched branch/JALR moves into IF/ID this cycle.
+	wire if_ctrl_accept = !take_redirect && !pipeline_stall && fetch_valid && (pd_br || pd_jalr);
+	always_ff @(posedge clk) begin
+		if (reset) begin
+			perf_instret <= '0;
+			perf_branches <= '0;
+			perf_br_mispredicts <= '0;
+			perf_jalrs <= '0;
+			perf_jalr_mispredicts <= '0;
+			perf_btb_lookups <= '0;
+			perf_btb_hits <= '0;
+		end else begin
+			if (mem_wb.valid) perf_instret <= perf_instret + 64'd1;
+			if (if_ctrl_accept) begin
+				perf_btb_lookups <= perf_btb_lookups + 64'd1;
+				if (fetch_btb_hit) perf_btb_hits <= perf_btb_hits + 64'd1;
+			end
+			if (ex_advance && ex_is_branch) begin
+				perf_branches <= perf_branches + 64'd1;
+				if (take_redirect) perf_br_mispredicts <= perf_br_mispredicts + 64'd1;
+			end
+			if (ex_advance && id_ex.codeword == JALR) begin
+				perf_jalrs <= perf_jalrs + 64'd1;
+				if (take_redirect) perf_jalr_mispredicts <= perf_jalr_mispredicts + 64'd1;
+			end
+		end
+	end
+
+	function automatic real pct(input logic [63:0] num, input logic [63:0] den);
+		return (den == 0) ? 0.0 : 100.0 * $itor(num) / $itor(den);
+	endfunction
+
+	final begin
+		$display("==== perf: cycles=%0d instret=%0d IPC=%0.3f",
+			cycle_count, perf_instret,
+			(cycle_count == 0) ? 0.0 : $itor(perf_instret) / $itor(cycle_count));
+		$display("==== perf: branches=%0d mispredicts=%0d (%0.2f%%)",
+			perf_branches, perf_br_mispredicts, pct(perf_br_mispredicts, perf_branches));
+		$display("==== perf: jalr=%0d mispredicts=%0d (%0.2f%%)",
+			perf_jalrs, perf_jalr_mispredicts, pct(perf_jalr_mispredicts, perf_jalrs));
+		$display("==== perf: BTB (%0d entries) hits on fetched branch/jalr=%0d/%0d (%0.2f%%)",
+			BTB_ENTRIES, perf_btb_hits, perf_btb_lookups, pct(perf_btb_hits, perf_btb_lookups));
 	end
 
 	initial begin
