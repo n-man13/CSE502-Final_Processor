@@ -311,21 +311,23 @@ module decoder (
 endmodule
 
 module regfile (
-	output logic [63:0] rs1_data, rs2_data,
+	output logic [63:0] rs1_data, rs2_data, rs1_data_1, rs2_data_1,
 	output logic [63:0] syscall_a0, syscall_a1, syscall_a2,
 	output logic [63:0] syscall_a3, syscall_a4, syscall_a5,
 	output logic [63:0] syscall_a6, syscall_a7,
 	input logic clk,
 	input logic reset,
 	input logic [63:0] initial_sp,
-	input logic [4:0] rs1, rs2, rd,
-	input logic [63:0] wdata,
-	input logic write_enable
+	input logic [4:0] rs1, rs2, rs1_1, rs2_1, rd, rd_1,
+	input logic [63:0] wdata, wdata_1,
+	input logic write_enable, write_enable_1
 );
 	logic [63:0] regs [31:0];
 
 	assign rs1_data = (rs1 == 5'd0) ? 64'd0 : regs[rs1];
 	assign rs2_data = (rs2 == 5'd0) ? 64'd0 : regs[rs2];
+	assign rs1_data_1 = (rs1_1 == 5'd0) ? 64'd0 : regs[rs1_1];
+	assign rs2_data_1 = (rs2_1 == 5'd0) ? 64'd0 : regs[rs2_1];
 	assign syscall_a0 = (10 < 32) ? regs[10] : 64'd0;
 	assign syscall_a1 = (11 < 32) ? regs[11] : 64'd0;
 	assign syscall_a2 = (12 < 32) ? regs[12] : 64'd0;
@@ -340,8 +342,12 @@ module regfile (
 			for (int i = 0; i < 32; i = i + 1)
 				regs[i] <= 64'b0;
 			regs[2] <= initial_sp;
-		end else if (write_enable && rd != 5'd0)
-			regs[rd] <= wdata;
+		end else begin
+			if (write_enable && rd != 5'd0)
+				regs[rd] <= wdata;
+			if (write_enable_1 && rd_1 != 5'd0)
+				regs[rd_1] <= wdata_1;
+		end
 	end
 
 	// for the dump at the end
@@ -759,6 +765,47 @@ typedef struct packed {
 	logic [1:0] mem_to_reg; // 00 ALU, 01 memory/atomic result, 10 ecall return
 } control_t;
 
+function automatic logic pairable_integer(input codeword_t codeword);
+	case (codeword)
+		LUI, AUIPC,
+		ADDI, SLTI, SLTIU, XORI, ORI, ANDI, SLLI, SRLI, SRAI,
+		ADD, SUB, SLL, SLT, SLTU, XOR, SRL, SRA, OR, AND,
+		ADDIW, SLLIW, SRLIW, SRAIW, ADDW, SUBW, SLLW, SRLW, SRAW:
+			pairable_integer = 1'b1;
+		default: pairable_integer = 1'b0;
+	endcase
+endfunction
+
+function automatic logic instruction_uses_rs1(input codeword_t codeword);
+	case (codeword)
+		ADDI, SLTI, SLTIU, XORI, ORI, ANDI, SLLI, SRLI, SRAI,
+		ADD, SUB, SLL, SLT, SLTU, XOR, SRL, SRA, OR, AND,
+		ADDIW, SLLIW, SRLIW, SRAIW, ADDW, SUBW, SLLW, SRLW, SRAW,
+		MUL, MULH, MULHSU, MULHU, DIV, DIVU, REM, REMU,
+		MULW, DIVW, DIVUW, REMW, REMUW,
+		LB, LH, LW, LD, LBU, LHU, LWU,
+		SB, SH, SW, SD,
+		BEQ, BNE, BLT, BGE, BLTU, BGEU, JALR,
+		CSRRW, CSRRS, CSRRC,
+		LR_W, LR_D, SC_W, SC_D, AMO_W, AMO_D:
+			instruction_uses_rs1 = 1'b1;
+		default: instruction_uses_rs1 = 1'b0;
+	endcase
+endfunction
+
+function automatic logic instruction_uses_rs2(input codeword_t codeword);
+	case (codeword)
+		ADD, SUB, SLL, SLT, SLTU, XOR, SRL, SRA, OR, AND,
+		ADDW, SUBW, SLLW, SRLW, SRAW,
+		MUL, MULH, MULHSU, MULHU, DIV, DIVU, REM, REMU,
+		MULW, DIVW, DIVUW, REMW, REMUW,
+		SB, SH, SW, SD,
+		BEQ, BNE, BLT, BGE, BLTU, BGEU,
+		SC_W, SC_D, AMO_W, AMO_D: instruction_uses_rs2 = 1'b1;
+		default: instruction_uses_rs2 = 1'b0;
+	endcase
+endfunction
+
 // Direct-mapped branch target buffer. Conditional branches use the 2-bit
 // counter for direction; JALR entries only supply a target.
 module btb #(
@@ -769,6 +816,10 @@ module btb #(
 	output logic lookup_hit,
 	output logic [1:0] lookup_ctr,
 	output logic [63:0] lookup_target,
+	input  logic [63:0] lookup_pc_1,
+	output logic lookup_hit_1,
+	output logic [1:0] lookup_ctr_1,
+	output logic [63:0] lookup_target_1,
 	input  logic upd_valid,
 	input  logic upd_is_branch, // 0: JALR
 	input  logic [63:0] upd_pc,
@@ -784,9 +835,13 @@ module btb #(
 	logic [1:0] ctr [ENTRIES];
 
 	wire [IDX-1:0] l_idx = lookup_pc[2 +: IDX];
+	wire [IDX-1:0] l_idx_1 = lookup_pc_1[2 +: IDX];
 	assign lookup_hit = valid[l_idx] && (tag[l_idx] == lookup_pc[63 -: TAG]);
 	assign lookup_ctr = ctr[l_idx];
 	assign lookup_target = target[l_idx];
+	assign lookup_hit_1 = valid[l_idx_1] && (tag[l_idx_1] == lookup_pc_1[63 -: TAG]);
+	assign lookup_ctr_1 = ctr[l_idx_1];
+	assign lookup_target_1 = target[l_idx_1];
 
 	wire [IDX-1:0] u_idx = upd_pc[2 +: IDX];
 	wire [TAG-1:0] u_tag = upd_pc[63 -: TAG];
@@ -933,12 +988,18 @@ module top
 	id_ex_t id_ex;
 	ex_mem_t ex_mem;
 	mem_wb_t mem_wb;
+	if_id_t if_id_1;
+	id_ex_t id_ex_1;
+	ex_mem_t ex_mem_1;
+	mem_wb_t mem_wb_1;
 
 	logic [63:0] pc;
 	logic [63:0] if_req_pc; // next I-fetch address (decoupled from pipe PC updates)
 	logic [63:0] fetch_pc;
 	logic [31:0] fetch_instr;
+	logic [31:0] fetch_instr_1;
 	logic fetch_valid;
+	logic fetch_pair_valid;
 	logic [2:0] zero_instr_count;
 	logic pipeline_all_zero;
 	logic halting;            // main returned to address 0: drain, then finish
@@ -952,6 +1013,9 @@ module top
 	logic btb_hit, btb_hit_q, fetch_btb_hit;
 	logic [1:0] btb_ctr, btb_ctr_q, fetch_btb_ctr;
 	logic [63:0] btb_tgt, btb_tgt_q, fetch_btb_tgt;
+	logic btb_hit_1, btb_hit_1_q, fetch_btb_hit_1;
+	logic [1:0] btb_ctr_1, btb_ctr_1_q, fetch_btb_ctr_1;
+	logic [63:0] btb_tgt_1, btb_tgt_1_q, fetch_btb_tgt_1;
 	logic if_pred_taken;
 	logic [63:0] if_pred_target;
 	logic act_taken;          // EX: actual outcome of a control transfer
@@ -959,15 +1023,30 @@ module top
 	logic btb_upd_valid;
 
 	logic [63:0] regA_value, regB_value;
+	logic [63:0] regA_value_1, regB_value_1;
 	logic [63:0] id_regA, id_regB;
+	logic [63:0] id_regA_1, id_regB_1;
 	logic [63:0] immediate;
+	logic [63:0] immediate_1;
 	logic [4:0] rs1, rs2, rd;
+	logic [4:0] rs1_1, rs2_1, rd_1;
 	logic has_rd;
+	logic has_rd_1;
 	codeword_t id_codeword;
+	codeword_t id_codeword_1;
 	control_t decode_control;
+	control_t decode_control_1;
+	codeword_t fetch_codeword, fetch_codeword_1;
+	logic [4:0] fetch_decoded_rd, fetch_decoded_rd_1;
+	logic fetch_has_rd, fetch_has_rd_1;
+	logic fetch_pair_eligible;
 	logic [63:0] execute_alu_result;
+	logic [63:0] execute_alu_result_1;
 	logic [63:0] alu_raw_result;
+	logic [63:0] alu_raw_result_1;
 	logic [63:0] execute_target;
+	logic [63:0] ex_operandA_1, ex_operandB_1;
+	logic [63:0] alu_a_1, alu_b_1;
 	logic redirect;
 	logic [63:0] redirect_pc;
 	logic load_use_stall;
@@ -975,7 +1054,9 @@ module top
 
 	logic [63:0] ecall_ret;
 	logic [63:0] write_data;
+	logic [63:0] write_data_1;
 	logic write_enable;
+	logic write_enable_1;
 	logic [63:0] d_load_data;
 	logic d_read_ready;
 	logic d_write_ready;
@@ -1010,9 +1091,35 @@ module top
 		.clk(clk), .reset(reset),
 		.lookup_pc(if_req_pc), .lookup_hit(btb_hit),
 		.lookup_ctr(btb_ctr), .lookup_target(btb_tgt),
+		.lookup_pc_1(if_req_pc + 64'd4), .lookup_hit_1(btb_hit_1),
+		.lookup_ctr_1(btb_ctr_1), .lookup_target_1(btb_tgt_1),
 		.upd_valid(btb_upd_valid), .upd_is_branch(id_ex.codeword != JALR),
 		.upd_pc(id_ex.pc), .upd_taken(act_taken), .upd_target(act_target)
 	);
+
+	decoder decode_fetch (
+		.instr(fetch_instr), .codeword(fetch_codeword),
+		.rd(fetch_decoded_rd), .has_rd(fetch_has_rd)
+	);
+	decoder decode_fetch_1 (
+		.instr(fetch_instr_1), .codeword(fetch_codeword_1),
+		.rd(fetch_decoded_rd_1), .has_rd(fetch_has_rd_1)
+	);
+
+	wire [4:0] fetch_rs1 = fetch_instr[19:15];
+	wire [4:0] fetch_rs2 = fetch_instr[24:20];
+	wire [4:0] fetch_rs1_1 = fetch_instr_1[19:15];
+	wire [4:0] fetch_rs2_1 = fetch_instr_1[24:20];
+	wire fetch_pair_raw =
+		(fetch_has_rd && fetch_decoded_rd != 5'd0) &&
+		((instruction_uses_rs1(fetch_codeword_1) && fetch_decoded_rd == fetch_rs1_1) ||
+		 (instruction_uses_rs2(fetch_codeword_1) && fetch_decoded_rd == fetch_rs2_1));
+	wire fetch_pair_waw =
+		fetch_has_rd && fetch_has_rd_1 && fetch_decoded_rd != 5'd0 &&
+		(fetch_decoded_rd == fetch_decoded_rd_1);
+	assign fetch_pair_eligible = fetch_pair_valid &&
+		pairable_integer(fetch_codeword) && pairable_integer(fetch_codeword_1) &&
+		!fetch_pair_raw && !fetch_pair_waw;
 
 	// Partial decode of the fetched word: just enough to find control transfers
 	// and their PC-relative targets.
@@ -1165,19 +1272,27 @@ module top
 	decoder decode_if (
 		.instr(if_id.instr), .codeword(id_codeword), .rd(), .has_rd(has_rd)
 	);
+	decoder decode_if_1 (
+		.instr(if_id_1.instr), .codeword(id_codeword_1), .rd(), .has_rd(has_rd_1)
+	);
 
 	assign rs1 = if_id.instr[19:15];
 	assign rs2 = if_id.instr[24:20];
+	assign rs1_1 = if_id_1.instr[19:15];
+	assign rs2_1 = if_id_1.instr[24:20];
 
 	regfile registers (
 		.rs1_data(regA_value), .rs2_data(regB_value),
+		.rs1_data_1(regA_value_1), .rs2_data_1(regB_value_1),
 		.syscall_a0(syscall_args[0]), .syscall_a1(syscall_args[1]),
 		.syscall_a2(syscall_args[2]), .syscall_a3(syscall_args[3]),
 		.syscall_a4(syscall_args[4]), .syscall_a5(syscall_args[5]),
 		.syscall_a6(syscall_args[6]), .syscall_a7(syscall_args[7]),
 		.clk(clk), .reset(reset), .initial_sp(stackptr),
-		.rs1(rs1), .rs2(rs2), .rd(mem_wb.rd),
-		.wdata(write_data), .write_enable(write_enable)
+		.rs1(rs1), .rs2(rs2), .rs1_1(rs1_1), .rs2_1(rs2_1),
+		.rd(mem_wb.rd), .rd_1(mem_wb_1.rd),
+		.wdata(write_data), .wdata_1(write_data_1),
+		.write_enable(write_enable), .write_enable_1(write_enable_1)
 	);
 
 	always_comb begin
@@ -1207,37 +1322,100 @@ module top
 		endcase
 	end
 
+	always_comb begin
+		decode_control_1 = '0;
+		immediate_1 = {{52{if_id_1.instr[31]}}, if_id_1.instr[31:20]};
+		rd_1 = if_id_1.instr[11:7];
+		case (id_codeword_1)
+			LUI: begin immediate_1={{32{if_id_1.instr[31]}},if_id_1.instr[31:12],12'b0}; decode_control_1.alu_src=1'b1; decode_control_1.reg_write=has_rd_1; end
+			AUIPC: begin immediate_1={{32{if_id_1.instr[31]}},if_id_1.instr[31:12],12'b0}; decode_control_1.alu_src=1'b1; decode_control_1.reg_write=has_rd_1; end
+			JAL: begin immediate_1={{43{if_id_1.instr[31]}},if_id_1.instr[31],if_id_1.instr[19:12],if_id_1.instr[20],if_id_1.instr[30:21],1'b0}; decode_control_1.jump=1'b1; decode_control_1.reg_write=has_rd_1; end
+			JALR: begin immediate_1={{52{if_id_1.instr[31]}},if_id_1.instr[31:20]}; decode_control_1.jump=1'b1; decode_control_1.alu_src=1'b1; decode_control_1.reg_write=has_rd_1; end
+			BEQ,BNE,BLT,BGE,BLTU,BGEU: begin immediate_1={{51{if_id_1.instr[31]}},if_id_1.instr[31],if_id_1.instr[7],if_id_1.instr[30:25],if_id_1.instr[11:8],1'b0}; decode_control_1.branch=1'b1; end
+			LB,LH,LW,LBU,LHU,LWU,LD: begin immediate_1={{52{if_id_1.instr[31]}},if_id_1.instr[31:20]}; decode_control_1.alu_src=1'b1; decode_control_1.mem_read=1'b1; decode_control_1.mem_to_reg=2'b01; decode_control_1.reg_write=has_rd_1; end
+			SB,SH,SW,SD: begin immediate_1={{52{if_id_1.instr[31]}},if_id_1.instr[31:25],if_id_1.instr[11:7]}; decode_control_1.alu_src=1'b1; decode_control_1.mem_write=1'b1; end
+			ADDI,SLTI,SLTIU,XORI,ORI,ANDI,ADDIW: begin decode_control_1.alu_src=1'b1; decode_control_1.reg_write=has_rd_1; end
+			SLLI,SRLI,SRAI: begin immediate_1={{58{1'b0}},if_id_1.instr[25:20]}; decode_control_1.alu_src=1'b1; decode_control_1.reg_write=has_rd_1; end
+			SLLIW,SRLIW,SRAIW: begin immediate_1={{59{1'b0}},if_id_1.instr[24:20]}; decode_control_1.alu_src=1'b1; decode_control_1.reg_write=has_rd_1; end
+			ADD,SUB,SLL,SLT,SLTU,XOR,SRL,SRA,OR,AND,
+			MUL,MULH,MULHSU,MULHU,DIV,DIVU,REM,REMU,
+			ADDW,SUBW,SLLW,SRLW,SRAW,MULW,DIVW,DIVUW,REMW,REMUW: decode_control_1.reg_write=has_rd_1;
+			ECALL: begin decode_control_1.reg_write=1'b1; rd_1=5'd10; decode_control_1.mem_to_reg=2'b10; end
+			LR_W,LR_D: begin decode_control_1.mem_read=1'b1; decode_control_1.mem_to_reg=2'b01; decode_control_1.reg_write=has_rd_1; end
+			SC_W,SC_D: begin decode_control_1.mem_write=1'b1; decode_control_1.mem_to_reg=2'b01; decode_control_1.reg_write=has_rd_1; end
+			AMO_W,AMO_D: begin decode_control_1.mem_read=1'b1; decode_control_1.mem_write=1'b1; decode_control_1.amo=1'b1; decode_control_1.mem_to_reg=2'b01; decode_control_1.reg_write=has_rd_1; end
+			CSRRW,CSRRS,CSRRC,CSRRWI,CSRRSI,CSRRCI: decode_control_1.reg_write=has_rd_1;
+			default: begin end
+		endcase
+	end
+
 	// EX/MEM can only forward ALU results; memory, atomic and ecall results are
 	// not known until MEM/WB (the hazard logic below stalls for those).
 	wire ex_mem_fwd = ex_mem.valid && ex_mem.control.reg_write && ex_mem.rd != 0 &&
 		ex_mem.control.mem_to_reg == 2'b00;
+	wire ex_mem_1_fwd = ex_mem_1.valid && ex_mem_1.control.reg_write && ex_mem_1.rd != 0 &&
+		ex_mem_1.control.mem_to_reg == 2'b00;
 	wire mem_wb_fwd = mem_wb.valid && write_enable && mem_wb.rd != 0;
+	wire mem_wb_1_fwd = mem_wb_1.valid && write_enable_1 && mem_wb_1.rd != 0;
 
-	// The younger EX/MEM result takes priority over MEM/WB.
+	// Younger lane results take priority over older lanes and prior stages.
 	always_comb begin
 		id_regA = regA_value;
 		id_regB = regB_value;
+		id_regA_1 = regA_value_1;
+		id_regB_1 = regB_value_1;
 		if (mem_wb_fwd && mem_wb.rd == rs1) id_regA = write_data;
 		if (mem_wb_fwd && mem_wb.rd == rs2) id_regB = write_data;
+		if (mem_wb_fwd && mem_wb.rd == rs1_1) id_regA_1 = write_data;
+		if (mem_wb_fwd && mem_wb.rd == rs2_1) id_regB_1 = write_data;
+		if (mem_wb_1_fwd && mem_wb_1.rd == rs1) id_regA = write_data_1;
+		if (mem_wb_1_fwd && mem_wb_1.rd == rs2) id_regB = write_data_1;
+		if (mem_wb_1_fwd && mem_wb_1.rd == rs1_1) id_regA_1 = write_data_1;
+		if (mem_wb_1_fwd && mem_wb_1.rd == rs2_1) id_regB_1 = write_data_1;
 		if (ex_mem_fwd && ex_mem.rd == rs1) id_regA = ex_mem.alu_result;
 		if (ex_mem_fwd && ex_mem.rd == rs2) id_regB = ex_mem.alu_result;
+		if (ex_mem_fwd && ex_mem.rd == rs1_1) id_regA_1 = ex_mem.alu_result;
+		if (ex_mem_fwd && ex_mem.rd == rs2_1) id_regB_1 = ex_mem.alu_result;
+		if (ex_mem_1_fwd && ex_mem_1.rd == rs1) id_regA = ex_mem_1.alu_result;
+		if (ex_mem_1_fwd && ex_mem_1.rd == rs2) id_regB = ex_mem_1.alu_result;
+		if (ex_mem_1_fwd && ex_mem_1.rd == rs1_1) id_regA_1 = ex_mem_1.alu_result;
+		if (ex_mem_1_fwd && ex_mem_1.rd == rs2_1) id_regB_1 = ex_mem_1.alu_result;
 	end
 
 	logic [63:0] ex_operandA, ex_operandB;
 	always_comb begin
 		ex_operandA=id_ex.regA; ex_operandB=id_ex.regB;
+		ex_operandA_1=id_ex_1.regA; ex_operandB_1=id_ex_1.regB;
 		if (mem_wb_fwd && mem_wb.rd == id_ex.rs1) ex_operandA=write_data;
 		if (mem_wb_fwd && mem_wb.rd == id_ex.rs2) ex_operandB=write_data;
+		if (mem_wb_fwd && mem_wb.rd == id_ex_1.rs1) ex_operandA_1=write_data;
+		if (mem_wb_fwd && mem_wb.rd == id_ex_1.rs2) ex_operandB_1=write_data;
+		if (mem_wb_1_fwd && mem_wb_1.rd == id_ex.rs1) ex_operandA=write_data_1;
+		if (mem_wb_1_fwd && mem_wb_1.rd == id_ex.rs2) ex_operandB=write_data_1;
+		if (mem_wb_1_fwd && mem_wb_1.rd == id_ex_1.rs1) ex_operandA_1=write_data_1;
+		if (mem_wb_1_fwd && mem_wb_1.rd == id_ex_1.rs2) ex_operandB_1=write_data_1;
 		if (ex_mem_fwd && ex_mem.rd == id_ex.rs1) ex_operandA=ex_mem.alu_result;
 		if (ex_mem_fwd && ex_mem.rd == id_ex.rs2) ex_operandB=ex_mem.alu_result;
+		if (ex_mem_fwd && ex_mem.rd == id_ex_1.rs1) ex_operandA_1=ex_mem.alu_result;
+		if (ex_mem_fwd && ex_mem.rd == id_ex_1.rs2) ex_operandB_1=ex_mem.alu_result;
+		if (ex_mem_1_fwd && ex_mem_1.rd == id_ex.rs1) ex_operandA=ex_mem_1.alu_result;
+		if (ex_mem_1_fwd && ex_mem_1.rd == id_ex.rs2) ex_operandB=ex_mem_1.alu_result;
+		if (ex_mem_1_fwd && ex_mem_1.rd == id_ex_1.rs1) ex_operandA_1=ex_mem_1.alu_result;
+		if (ex_mem_1_fwd && ex_mem_1.rd == id_ex_1.rs2) ex_operandB_1=ex_mem_1.alu_result;
 	end
 
 	logic [63:0] alu_a, alu_b;
 	alu execute_alu (.result(alu_raw_result), .a(alu_a), .b(alu_b), .codeword(id_ex.codeword));
+	alu execute_alu_1 (.result(alu_raw_result_1), .a(alu_a_1), .b(alu_b_1), .codeword(id_ex_1.codeword));
 	always_comb begin
 		alu_a=ex_operandA; alu_b=id_ex.control.alu_src?id_ex.immediate:ex_operandB;
 		if (id_ex.codeword==AUIPC) begin alu_a=id_ex.pc; alu_b=id_ex.immediate; end
+		alu_a_1=ex_operandA_1;
+		alu_b_1=id_ex_1.control.alu_src?id_ex_1.immediate:ex_operandB_1;
+		if (id_ex_1.codeword==AUIPC) begin alu_a_1=id_ex_1.pc; alu_b_1=id_ex_1.immediate; end
 	end
+
+	assign execute_alu_result_1 = alu_raw_result_1;
 
 	wire ex_is_branch = id_ex.codeword inside {BEQ, BNE, BLT, BGE, BLTU, BGEU};
 
@@ -1281,12 +1459,17 @@ module top
 	// EX/MEM holds a result EX cannot forward (load, atomic, ecall) that ID/EX
 	// needs: retire it into MEM/WB first, then forward from there.
 	wire ex_dep = ex_mem.valid && ex_mem.control.reg_write && (ex_mem.rd != 5'd0) &&
-		(ex_mem.control.mem_to_reg != 2'b00) && id_ex.valid &&
-		((ex_mem.rd == id_ex.rs1) || (ex_mem.rd == id_ex.rs2));
+		(ex_mem.control.mem_to_reg != 2'b00) &&
+		((id_ex.valid &&
+		  ((instruction_uses_rs1(id_ex.codeword) && ex_mem.rd == id_ex.rs1) ||
+		   (instruction_uses_rs2(id_ex.codeword) && ex_mem.rd == id_ex.rs2))) ||
+		 (id_ex_1.valid &&
+		  ((instruction_uses_rs1(id_ex_1.codeword) && ex_mem.rd == id_ex_1.rs1) ||
+		   (instruction_uses_rs2(id_ex_1.codeword) && ex_mem.rd == id_ex_1.rs2))));
 
 	assign pipeline_stall = d_mem_busy || ex_dep;
 
-	// Do not redirect-flush while EX/MEM is still busy or the branch's operands are not ready.
+	// Do not redirect-flush while EX/MEM is still busy or either lane is dependent.
 	wire take_redirect = redirect && !d_mem_busy && !ex_dep;
 	// The instruction in EX leaves it this cycle (exactly once per instruction).
 	wire ex_advance = id_ex.valid && (take_redirect || !pipeline_stall);
@@ -1335,16 +1518,24 @@ module top
 			if_req_pc <= entry;
 			fetch_pc <= entry;
 			fetch_instr <= '0;
+			fetch_instr_1 <= '0;
 			fetch_valid <= 1'b0;
+			fetch_pair_valid <= 1'b0;
 			i_pending <= 1'b0;
 			i_pending_pc <= entry;
 			i_cancel_resp <= 1'b0;
 			btb_hit_q <= 1'b0;
 			btb_ctr_q <= '0;
 			btb_tgt_q <= '0;
+			btb_hit_1_q <= 1'b0;
+			btb_ctr_1_q <= '0;
+			btb_tgt_1_q <= '0;
 			fetch_btb_hit <= 1'b0;
 			fetch_btb_ctr <= '0;
 			fetch_btb_tgt <= '0;
+			fetch_btb_hit_1 <= 1'b0;
+			fetch_btb_ctr_1 <= '0;
+			fetch_btb_tgt_1 <= '0;
 			d_pending <= 1'b0;
 			amo_phase <= 1'b0;
 			amo_old <= '0;
@@ -1354,15 +1545,19 @@ module top
 			resv_addr <= '0;
 			ecall_guard <= '0;
 			if_id <= '0; id_ex <= '0; ex_mem <= '0; mem_wb <= '0;
+			if_id_1 <= '0; id_ex_1 <= '0; ex_mem_1 <= '0; mem_wb_1 <= '0;
 		end else begin
 			if (take_redirect) begin
 				pc <= redirect_pc;
 				if_req_pc <= redirect_pc;
 				fetch_valid <= 1'b0;
+				fetch_pair_valid <= 1'b0;
 				i_pending <= 1'b0;
 				i_cancel_resp <= 1'b1;
 				if_id <= '0;
 				id_ex <= '0;
+				if_id_1 <= '0;
+				id_ex_1 <= '0;
 				// Older EX/MEM instruction retires (with real load data, not a struct cast).
 				mem_wb.valid <= ex_mem.valid;
 				mem_wb.instr <= ex_mem.instr;
@@ -1374,6 +1569,16 @@ module top
 				mem_wb.rd <= ex_mem.rd;
 				mem_wb.codeword <= ex_mem.codeword;
 				mem_wb.control <= ex_mem.control;
+				mem_wb_1.valid <= ex_mem_1.valid;
+				mem_wb_1.instr <= ex_mem_1.instr;
+				mem_wb_1.pc <= ex_mem_1.pc;
+				mem_wb_1.pc_plus_1 <= ex_mem_1.pc_plus_1;
+				mem_wb_1.alu_result <= ex_mem_1.alu_result;
+				mem_wb_1.pc_plus_1_plus_offset <= ex_mem_1.pc_plus_1_plus_offset;
+				mem_wb_1.loaded_data <= '0;
+				mem_wb_1.rd <= ex_mem_1.rd;
+				mem_wb_1.codeword <= ex_mem_1.codeword;
+				mem_wb_1.control <= ex_mem_1.control;
 				// Branch/jump occupies EX/MEM after the flush.
 				ex_mem.valid <= id_ex.valid;
 				ex_mem.instr <= id_ex.instr;
@@ -1385,6 +1590,7 @@ module top
 				ex_mem.rd <= id_ex.rd;
 				ex_mem.codeword <= id_ex.codeword;
 				ex_mem.control <= id_ex.control;
+				ex_mem_1 <= id_ex_1;
 			end else begin
 				if (i_cpu_req_valid && i_cpu_req_ready) begin
 					i_pending <= 1'b1;
@@ -1392,6 +1598,9 @@ module top
 					btb_hit_q <= btb_hit;
 					btb_ctr_q <= btb_ctr;
 					btb_tgt_q <= btb_tgt;
+					btb_hit_1_q <= btb_hit_1;
+					btb_ctr_1_q <= btb_ctr_1;
+					btb_tgt_1_q <= btb_tgt_1;
 				end
 				if (i_cpu_resp_valid && i_pending && !i_cancel_resp) begin
 					i_pending <= 1'b0;
@@ -1399,13 +1608,19 @@ module top
 					fetch_instr <= i_pending_pc[2] ?
 						i_cpu_resp_rdata[63:32] :
 						i_cpu_resp_rdata[31:0];
+					fetch_instr_1 <= i_pending_pc[2] ? 32'b0 : i_cpu_resp_rdata[63:32];
 					fetch_valid <= 1'b1;
+					fetch_pair_valid <= !i_pending_pc[2];
 					fetch_btb_hit <= btb_hit_q;
 					fetch_btb_ctr <= btb_ctr_q;
 					fetch_btb_tgt <= btb_tgt_q;
+					fetch_btb_hit_1 <= btb_hit_1_q;
+					fetch_btb_ctr_1 <= btb_ctr_1_q;
+					fetch_btb_tgt_1 <= btb_tgt_1_q;
 				end else if (i_cancel_resp && i_cpu_resp_valid) begin
 					i_pending <= 1'b0;
 					i_cancel_resp <= 1'b0;
+					fetch_pair_valid <= 1'b0;
 				end else if (i_cancel_resp && !i_pending) begin
 					// Redirect cancelled before a response was outstanding.
 					i_cancel_resp <= 1'b0;
@@ -1419,11 +1634,37 @@ module top
 						if_id.pc_plus_1 <= fetch_pc + 64'd4;
 						if_id.pred_taken <= if_pred_taken;
 						if_id.pred_target <= if_pred_target;
-						pc <= if_pred_target;
-						if_req_pc <= if_pred_target;
-						fetch_valid <= 1'b0;
+						if (fetch_pair_eligible && !if_pred_taken) begin
+							if_id_1.valid <= 1'b1;
+							if_id_1.instr <= fetch_instr_1;
+							if_id_1.pc <= fetch_pc + 64'd4;
+							if_id_1.pc_plus_1 <= fetch_pc + 64'd8;
+							if_id_1.pred_taken <= 1'b0;
+							if_id_1.pred_target <= fetch_pc + 64'd8;
+							pc <= fetch_pc + 64'd8;
+							if_req_pc <= fetch_pc + 64'd8;
+							fetch_valid <= 1'b0;
+							fetch_pair_valid <= 1'b0;
+						end else if (fetch_pair_valid && !if_pred_taken) begin
+							if_id_1 <= '0;
+							fetch_instr <= fetch_instr_1;
+							fetch_pc <= fetch_pc + 64'd4;
+							fetch_btb_hit <= fetch_btb_hit_1;
+							fetch_btb_ctr <= fetch_btb_ctr_1;
+							fetch_btb_tgt <= fetch_btb_tgt_1;
+							fetch_pair_valid <= 1'b0;
+							pc <= fetch_pc + 64'd4;
+							if_req_pc <= fetch_pc + 64'd4;
+						end else begin
+							if_id_1 <= '0;
+							pc <= if_pred_target;
+							if_req_pc <= if_pred_target;
+							fetch_valid <= 1'b0;
+							fetch_pair_valid <= 1'b0;
+						end
 					end else begin
 						if_id <= '0;
+						if_id_1 <= '0;
 					end
 
 					id_ex.valid <= if_id.valid;
@@ -1440,6 +1681,20 @@ module top
 					id_ex.control <= decode_control;
 					id_ex.pred_taken <= if_id.pred_taken;
 					id_ex.pred_target <= if_id.pred_target;
+					id_ex_1.valid <= if_id_1.valid;
+					id_ex_1.instr <= if_id_1.instr;
+					id_ex_1.pc <= if_id_1.pc;
+					id_ex_1.pc_plus_1 <= if_id_1.pc_plus_1;
+					id_ex_1.regA <= id_regA_1;
+					id_ex_1.regB <= id_regB_1;
+					id_ex_1.immediate <= immediate_1;
+					id_ex_1.rd <= rd_1;
+					id_ex_1.rs1 <= rs1_1;
+					id_ex_1.rs2 <= rs2_1;
+					id_ex_1.codeword <= id_codeword_1;
+					id_ex_1.control <= decode_control_1;
+					id_ex_1.pred_taken <= if_id_1.pred_taken;
+					id_ex_1.pred_target <= if_id_1.pred_target;
 
 					ex_mem.valid <= id_ex.valid;
 					ex_mem.instr <= id_ex.instr;
@@ -1451,6 +1706,16 @@ module top
 					ex_mem.rd <= id_ex.rd;
 					ex_mem.codeword <= id_ex.codeword;
 					ex_mem.control <= id_ex.control;
+					ex_mem_1.valid <= id_ex_1.valid;
+					ex_mem_1.instr <= id_ex_1.instr;
+					ex_mem_1.pc <= id_ex_1.pc;
+					ex_mem_1.pc_plus_1 <= id_ex_1.pc_plus_1;
+					ex_mem_1.alu_result <= execute_alu_result_1;
+					ex_mem_1.pc_plus_1_plus_offset <= id_ex_1.pc_plus_1 + id_ex_1.immediate;
+					ex_mem_1.regB <= ex_operandB_1;
+					ex_mem_1.rd <= id_ex_1.rd;
+					ex_mem_1.codeword <= id_ex_1.codeword;
+					ex_mem_1.control <= id_ex_1.control;
 
 					mem_wb.valid <= ex_mem.valid;
 					mem_wb.instr <= ex_mem.instr;
@@ -1462,6 +1727,16 @@ module top
 					mem_wb.rd <= ex_mem.rd;
 					mem_wb.codeword <= ex_mem.codeword;
 					mem_wb.control <= ex_mem.control;
+					mem_wb_1.valid <= ex_mem_1.valid;
+					mem_wb_1.instr <= ex_mem_1.instr;
+					mem_wb_1.pc <= ex_mem_1.pc;
+					mem_wb_1.pc_plus_1 <= ex_mem_1.pc_plus_1;
+					mem_wb_1.alu_result <= ex_mem_1.alu_result;
+					mem_wb_1.pc_plus_1_plus_offset <= ex_mem_1.pc_plus_1_plus_offset;
+					mem_wb_1.loaded_data <= '0;
+					mem_wb_1.rd <= ex_mem_1.rd;
+					mem_wb_1.codeword <= ex_mem_1.codeword;
+					mem_wb_1.control <= ex_mem_1.control;
 				end else if (!d_mem_busy) begin
 					// ex_dep: retire EX/MEM into MEM/WB, bubble EX/MEM, hold ID/EX and IF/ID
 					// so the dependent instruction forwards from MEM/WB next cycle.
@@ -1475,15 +1750,22 @@ module top
 					mem_wb.rd <= ex_mem.rd;
 					mem_wb.codeword <= ex_mem.codeword;
 					mem_wb.control <= ex_mem.control;
+					mem_wb_1 <= ex_mem_1;
 					ex_mem <= '0;
+					ex_mem_1 <= '0;
 					id_ex.regA <= ex_operandA;
 					id_ex.regB <= ex_operandB;
+					id_ex_1.regA <= ex_operandA_1;
+					id_ex_1.regB <= ex_operandB_1;
 				end else begin
 					// D-cache still busy: hold IF/ID, ID/EX and EX/MEM; WB has retired.
 					mem_wb <= '0;
+					mem_wb_1 <= '0;
 					// Capture values forwarded from WB now, since WB empties.
 					id_ex.regA <= ex_operandA;
 					id_ex.regB <= ex_operandB;
+					id_ex_1.regA <= ex_operandA_1;
+					id_ex_1.regB <= ex_operandB_1;
 				end
 			end
 
@@ -1611,11 +1893,19 @@ module top
 
 	// Commit and DPI calls
 	assign write_enable = mem_wb.valid && mem_wb.control.reg_write && mem_wb.rd != 5'd0;
+	assign write_enable_1 = mem_wb_1.valid && mem_wb_1.control.reg_write && mem_wb_1.rd != 5'd0;
 	always_comb begin
 		write_data=mem_wb.alu_result;
 		case (mem_wb.control.mem_to_reg)
 			2'b01: write_data=mem_wb.loaded_data;
 			2'b10: write_data=ecall_ret;
+			default: begin end
+		endcase
+
+		write_data_1=mem_wb_1.alu_result;
+		case (mem_wb_1.control.mem_to_reg)
+			2'b01: write_data_1=mem_wb_1.loaded_data;
+			2'b10: write_data_1=ecall_ret;
 			default: begin end
 		endcase
 	end
@@ -1624,8 +1914,11 @@ module top
 	// written the register file yet.
 	logic [63:0] ecall_args [0:7];
 	always_comb begin
-		for (int i = 0; i < 8; i = i + 1)
+		for (int i = 0; i < 8; i = i + 1) begin
 			ecall_args[i] = (mem_wb_fwd && mem_wb.rd == 5'(10 + i)) ? write_data : syscall_args[i];
+			if (mem_wb_1_fwd && mem_wb_1.rd == 5'(10 + i))
+				ecall_args[i] = write_data_1;
+		end
 	end
 
 	always_ff @(posedge clk) begin
@@ -1664,10 +1957,15 @@ module top
 	// or once every in-flight pipeline stage is a zero instruction.
 	assign pipeline_all_zero =
 		fetch_valid && (fetch_instr == 32'b0) &&
+		(!fetch_pair_valid || fetch_instr_1 == 32'b0) &&
 		if_id.valid && (if_id.instr == 32'b0) &&
+		(!if_id_1.valid || if_id_1.instr == 32'b0) &&
 		id_ex.valid && (id_ex.instr == 32'b0) &&
+		(!id_ex_1.valid || id_ex_1.instr == 32'b0) &&
 		ex_mem.valid && (ex_mem.instr == 32'b0) &&
-		mem_wb.valid && (mem_wb.instr == 32'b0);
+		(!ex_mem_1.valid || ex_mem_1.instr == 32'b0) &&
+		mem_wb.valid && (mem_wb.instr == 32'b0) &&
+		(!mem_wb_1.valid || mem_wb_1.instr == 32'b0);
 
 	always_ff @(posedge clk) begin
 		if (reset || take_redirect) begin
@@ -1675,7 +1973,8 @@ module top
 		end else begin
 			if (!pipeline_stall && fetch_valid) begin
 				if (fetch_instr == 32'b0)
-					zero_instr_count <= zero_instr_count + 3'd1;
+					zero_instr_count <= zero_instr_count +
+						((fetch_pair_eligible && fetch_instr_1 == 32'b0) ? 3'd2 : 3'd1);
 				else
 					zero_instr_count <= '0;
 			end
@@ -1706,7 +2005,9 @@ module top
 			perf_btb_lookups <= '0;
 			perf_btb_hits <= '0;
 		end else begin
-			if (mem_wb.valid) perf_instret <= perf_instret + 64'd1;
+			perf_instret <= perf_instret +
+				(mem_wb.valid ? 64'd1 : 64'd0) +
+				(mem_wb_1.valid ? 64'd1 : 64'd0);
 			if (if_ctrl_accept) begin
 				perf_btb_lookups <= perf_btb_lookups + 64'd1;
 				if (fetch_btb_hit) perf_btb_hits <= perf_btb_hits + 64'd1;

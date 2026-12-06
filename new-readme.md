@@ -1,31 +1,50 @@
-# RV64IM Single-Issue Processor
+# Two-Wide In-Order RV64IMA Processor
 
-This project implements a conservative single-issue, in-order RV64IM
-processor. It has one architectural instruction stream and does not implement
-superscalar dispatch or retirement.
+This project implements a conservative two-wide, in-order RV64IMA processor.
+The older instruction is lane 0; lane 1 may issue only with an independent,
+supported integer operation. RAW/WAW conflicts and unsupported instruction
+classes fall back to one instruction at a time. Execution and retirement
+remain in program order; there is no register renaming, reorder buffer, or
+out-of-order issue.
 
 ## Pipeline structure
 
-The processor uses explicit pipeline records:
+Each pipeline stage carries up to two ordered instruction records:
 
-1. IF/ID holds a fetched instruction and its PC.
-2. ID/EX holds decoded operands, the destination register, immediate data,
+1. IF/ID holds up to two fetched instructions and their PCs.
+2. ID/EX holds each lane's decoded operands, destination register, immediate,
    and control fields.
-3. EX/MEM holds an execute result or memory effective address and control
-   fields.
-4. MEM/WB holds the value or memory result that may be committed.
+3. EX/MEM carries both results; lane 0 alone may perform a data-memory
+   operation.
+4. MEM/WB commits valid results in lane order, with up to two register writes.
 
-Stages advance in program order. A mispredicted branch or jump invalidates
-younger fetch and decode state and restarts instruction fetch at the correct
-PC.
+Stages advance in program order. A mispredicted branch or jump invalidates all
+younger fetch and decode state, including lane 1, and restarts instruction
+fetch at the correct PC.
 
 ## Frontend
 
 The frontend fetches 64-byte instruction lines through the 16 KiB instruction
-L1 cache. Fetch is serialized: one instruction request is outstanding at a
-time, and the next request is issued when the fetched instruction enters
-IF/ID. The next fetch PC comes from the IF-stage branch predictor rather than
-always being PC + 4.
+L1 cache. It permits one cache request at a time; an aligned 64-bit response
+can supply two adjacent 32-bit instructions. If lane 1 cannot pair, it is
+retained for the next issue opportunity. An instruction at the upper half of
+a 64-bit beat is issued alone. The next fetch PC comes from the IF-stage
+branch predictor rather than always being PC + 4.
+
+## Decode and execute
+
+The decoder translates RV32 instruction words into codewords. Two read-port
+pairs, simple integer ALUs, and ordered writeback support two-wide pairing.
+The current pairing set is base integer ALU/logical and immediate operations,
+including word variants, LUI, and AUIPC. A pair is rejected if the younger
+instruction reads the older destination or both instructions write the same
+nonzero destination.
+
+RV64M operations remain supported but issue alone. Loads, stores, branches,
+jumps, atomics, ECALL, fences, and CSR instructions also issue alone; the
+single data-cache port and control-flow recovery remain ordered. Loads and
+stores use the 64 KiB write-back data L1 cache. Load values are sign-extended
+or zero-extended according to the instruction size.
 
 ## Branch prediction
 
@@ -60,23 +79,13 @@ always writes its target. RAS pushes and pops on a wrong path are not
 repaired; execute verifies every target, so this affects only accuracy, never
 correctness.
 
-## Decode and execute
-
-The decoder translates RV32 instruction words into codewords. The ALU supports
-the RV64I integer operations and RV64M multiply, divide, and remainder
-operations used by the project.
-
-Loads and stores use the 64 KiB write-back data L1 cache. Load values are
-sign-extended or zero-extended according to the instruction size. Stores are
-generated through the data-cache write interface and remain ordered through
-memory writeback.
-
 ## Control hazards
 
 Branches and jumps are resolved in execute against their IF-stage prediction.
 Only mispredictions flush younger pipeline state (IF/ID, ID/EX, and the
-in-flight fetch). Forwarding supplies EX/MEM and MEM/WB results to dependent
-instructions. A load-use dependency stalls decode until the load is available.
+in-flight fetch). Forwarding supplies both lanes' EX/MEM and MEM/WB results to
+dependent instructions. RAW pairs are serialized, and load-use dependencies
+stall until the load result is available.
 
 ## Memory and AXI
 
@@ -89,8 +98,8 @@ The cache wrappers share a small AXI arbiter:
 
 ## Commit and system calls
 
-Register writes occur only from valid MEM/WB entries. The architectural
-register file never receives speculative writeback. Stores call
+Register writes occur only from valid MEM/WB entries, in lane order. The
+architectural register file never receives speculative writeback. Stores call
 `do_pending_write` when accepted and `do_finish_write` after memory completion.
 Committed ECALL instructions call `do_ecall` with register arguments and write
 the returned value to register x10 where applicable.
@@ -104,8 +113,13 @@ make
 make run 'PROG=$(CSE502)/tests/project/prog1'
 make run PROG="/opt/shared/cse502/tests/wp1/prog1"
 cd mktest && make perf
-make run PROG="mktest/test_perf"
+make run PROG="../mktest/test_perf"
+make run PROG="../mktest/test_superscalar"
 ```
+
+`mktest/test_superscalar` checks independent dual retirement, RAW/WAW
+serialization, load-to-store and load-to-branch interlocks, ordered LR/SC/AMO
+operations, and wrong-path flushing after a taken branch.
 
 ### Performance counters
 
@@ -114,8 +128,8 @@ cycles, retired instructions, IPC, branch and JALR mispredict rates, and the
 BTB hit rate. To try a different BTB size, change `BTB_ENTRIES` in the `top`
 parameter list, or pass `-GBTB_ENTRIES=<n>` to Verilator.
 
-Measured results (no trace; prog2 run with argument `100`). Program output is
-identical in every configuration:
+Historical single-issue predictor measurements (no trace; prog2 run with
+argument `100`). Program output was identical in every configuration:
 
 | Program | No prediction | BTB 64 + RAS | BTB 256 + RAS |
 |---|---|---|---|
@@ -126,5 +140,6 @@ identical in every configuration:
 | Branch mispredicts (prog1 / prog4) | 28.5% / 45.2% | 11.3% / 26.1% | 11.3% / 15.9% |
 | JALR mispredicts (prog1 / prog4) | 100% / 100% | 1.6% / 0.04% | 1.5% / 0.02% |
 
-Gains are bounded by the serialized fetch, which delivers about one
-instruction every three cycles.
+The two-wide implementation was measured at 485,082 cycles and IPC 0.251 on
+`project/prog1` (121,732 retired instructions), compared with the historical
+BTB-64 single-issue result of 661,776 cycles and IPC 0.184.
