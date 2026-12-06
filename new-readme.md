@@ -130,14 +130,14 @@ parameter list, or pass `-GBTB_ENTRIES=<n>` to Verilator.
 
 Cycle and IPC measurements (no waveform tracing; `prog2` run with argument
 `100`). The first three columns are the historical single-issue predictor
-runs; the final column is the current two-wide implementation with the
-default 64-entry BTB and RAS.
+runs; the final two columns are the current two-wide implementation with a
+64-entry or 256-entry BTB, both with RAS enabled.
 
-| Program | No prediction (single-issue) | BTB 64 + RAS (single-issue) | BTB 256 + RAS (single-issue) | Two-wide, BTB 64 + RAS |
-| --- | --- | --- | --- | --- |
-| prog1 cycles (IPC) | 701,154 (0.174) | 661,776 (0.184) | 661,776 (0.184) | 485,082 (0.251) |
-| prog2 cycles (IPC) | 740,004 (0.175) | 697,698 (0.186) | 697,332 (0.186) | 509,292 (0.254) |
-| prog3 cycles (IPC) | 3,467,466 (0.204) | 3,156,276 (0.224) | 3,156,276 (0.224) | 2,051,931 (0.345) |
-| prog4 cycles (IPC) | 101,594,622 (0.227) | 95,915,064 (0.241) | 94,859,610 (0.243) | 62,207,373 (0.371) |
-| Branch mispredicts (prog1 / prog4) | 28.5% / 45.2% | 11.3% / 26.1% | 11.3% / 15.9% | 11.34% / 26.08% |
-| JALR mispredicts (prog1 / prog4) | 100% / 100% | 1.6% / 0.04% | 1.5% / 0.02% | 1.71% / 0.05% |
+| Program | No prediction (single-issue) | BTB 64 + RAS (single-issue) | BTB 256 + RAS (single-issue) | Two-wide, BTB 64 + RAS | Two-wide, BTB 256 + RAS |
+| --- | --- | --- | --- | --- | --- |
+| prog1 cycles (IPC) | 701,154 (0.174) | 661,776 (0.184) | 661,776 (0.184) | 485,082 (0.251) | 485,154 (0.251) |
+| prog2 cycles (IPC) | 740,004 (0.175) | 697,698 (0.186) | 697,332 (0.186) | 509,292 (0.254) | 508,902 (0.255) |
+| prog3 cycles (IPC) | 3,467,466 (0.204) | 3,156,276 (0.224) | 3,156,276 (0.224) | 2,051,931 (0.345) | 2,051,877 (0.345) |
+| prog4 cycles (IPC) | 101,594,622 (0.227) | 95,915,064 (0.241) | 94,859,610 (0.243) | 62,207,373 (0.371) | 60,905,289 (0.379) |
+| Branch mispredicts (prog1 / prog4) | 28.5% / 45.2% | 11.3% / 26.1% | 11.3% / 15.9% | 11.34% / 26.08% | 11.29% / 15.94% |
+| JALR mispredicts (prog1 / prog4) | 100% / 100% | 1.6% / 0.04% | 1.5% / 0.02% | 1.71% / 0.05% | 1.61% / 0.02% |
